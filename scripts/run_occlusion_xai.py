@@ -109,16 +109,8 @@ def load_dataset_and_model(
         weights_only=False,
     )
     model_config = checkpoint["model_config"]
-    model = controlled.NTSPredictor(
-        len(dataset["topic_to_idx"]),
-        model_config["embedding_dim"],
-        model_config["hidden_dim"],
-        model_config["out_dim"],
-        dataset["norm_degree"],
-        model_config["heads"],
-        model_config["dropout"],
-        model_config.get("pooling", "mean"),
-        model_config.get("fusion", "product"),
+    model = controlled.predictor_from_config(
+        len(dataset["topic_to_idx"]), dataset["norm_degree"], model_config,
     ).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()

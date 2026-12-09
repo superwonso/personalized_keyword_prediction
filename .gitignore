@@ -8,6 +8,10 @@ artifacts/
 checkpoints/
 models/
 logs/
+private_transfer*/
+transfer_desktop*/
+*.zip
+*.bundle
 
 # Model weights and serialized objects
 *.pth

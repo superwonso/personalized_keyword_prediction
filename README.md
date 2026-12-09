@@ -60,6 +60,40 @@ Use `--excluded-topics-file` to remove generic terms and `--topic-id-regex` when
 
 To run the common-pair baselines as well, omit `--skip-baselines` after installing `requirements-baselines.txt`.
 
+### Comparing model components
+
+For a paired ablation, reuse the same input directories, sampled cohort, split,
+seeds, dimensions and training settings. Use a **new output directory** for each
+run and check that the pair-manifest digests agree before comparing scores.
+To use the reference architecture, pass `--variant full --pooling candidate-attention --fusion rich`.
+Change only the option under study:
+
+| Option | Change from the reference |
+|---|---|
+| `--pooling mean` | Replace candidate-conditioned attention with mean pooling. |
+| `--variant candidate` | Predict from the candidate representation alone. |
+| `--variant local` | Keep the local graph encoder; replace global message passing with a node projection. |
+| `--variant linear` | Replace both graph encoders with node projections. |
+| `--variant no_degree` | Remove degree from the node inputs. |
+| `--variant concat` | Concatenate the two representations without their product or absolute difference. |
+| `--variant gcn` or `sage` | Replace both attention encoders with GCN or mean GraphSAGE layers. |
+| `--variant shared` | Tie the weights of the global and local graph encoders. |
+
+New checkpoints record the variant. Checkpoints without this field still use
+the original predictor. A candidate-only predictor ignores the scholar graph,
+so removing a local node should not affect its score.
+
+### Evaluating candidate rankings
+
+`scripts/ranking_metrics.py` provides `candidate_ranking(scores, labels)` for
+one scholar at a time. Supply every eligible candidate once, with aligned
+scores and binary relevance labels. The function returns Recall and NDCG at
+10, 20 and 50, MRR, average precision and ROC-AUC. It accepts unrounded
+logits or probabilities. It averages over ties for top-K metrics and MRR;
+AP treats ties as a single score threshold. Undefined values are NaN.
+Report the number of eligible scholars when averaging. Running this on a
+balanced sample of candidate pairs does not measure full-catalog ranking.
+
 ## Node-Occlusion XAI
 
 After a completed GNN run, generate top-five and worst-five scholar explanations:

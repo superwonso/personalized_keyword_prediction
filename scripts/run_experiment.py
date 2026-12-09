@@ -42,8 +42,11 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 from torch_geometric.data import Batch, Data
-from torch_geometric.nn import GATConv, global_mean_pool
-from torch_geometric.utils import degree, to_undirected
+from torch_geometric.nn import GATConv, GCNConv, SAGEConv, global_mean_pool
+from torch_geometric.utils import add_remaining_self_loops, degree, to_undirected
+
+
+VARIANTS = ("full", "candidate", "local", "linear", "no_degree", "concat", "gcn", "sage", "shared")
 from tqdm import tqdm
 
 FEATURE_NAMES = [f"x{i}" for i in range(1, 17)]
@@ -71,6 +74,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--out-dim", type=int, default=256)
     parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--variant", choices=VARIANTS, default="full")
     parser.add_argument("--learning-rate", type=float, default=7e-4)
     parser.add_argument("--dropout", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
@@ -197,6 +201,7 @@ def model_config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "dropout": args.dropout,
         "pooling": args.pooling,
         "fusion": args.fusion,
+        "variant": args.variant,
     }
 
 
@@ -906,6 +911,86 @@ class NTSPredictor(nn.Module):
         return self.predictor(features).view(-1)
 
 
+class AblationPredictor(NTSPredictor):
+    """Change one component of the dual-graph predictor at a time."""
+
+    def __init__(self, *, variant, **kwargs):
+        super().__init__(**kwargs)
+        self.variant = variant
+        hidden, out = kwargs["hidden_dim"], kwargs["out_dim"]
+        heads, dropout = kwargs["heads"], kwargs["dropout"]
+        width = kwargs["embedding_dim"] + int(variant != "no_degree")
+        for branch in ("gkn", "lkn"):
+            remove = (variant == "candidate" and branch == "lkn"
+                      or variant == "local" and branch == "gkn" or variant == "linear")
+            if remove:
+                delattr(self, branch + "_gnn1")
+                delattr(self, branch + "_gnn2")
+                if variant != "candidate":
+                    setattr(self, branch + "_proj", nn.Linear(width, out))
+            elif variant in ("gcn", "sage", "no_degree"):
+                delattr(self, branch + "_gnn1")
+                delattr(self, branch + "_gnn2")
+                if variant == "no_degree":
+                    layers = [GATConv(width, hidden // heads, heads=heads, dropout=dropout),
+                              GATConv(hidden, out, heads=1, concat=False, dropout=dropout)]
+                else:
+                    conv = GCNConv if variant == "gcn" else SAGEConv
+                    layers = [conv(width, hidden), conv(hidden, out)]
+                setattr(self, branch + "_convs", nn.ModuleList(layers))
+        if variant == "shared":
+            self.lkn_gnn1, self.lkn_gnn2 = self.gkn_gnn1, self.gkn_gnn2
+        if variant in ("concat", "candidate"):
+            self.predictor[0] = nn.Linear(out * (2 if variant == "concat" else 1), hidden)
+
+    def node_features(self, indices):
+        if self.variant == "no_degree":
+            return self.shared_embedding(indices)
+        return super().node_features(indices)
+
+    def _encode(self, branch, data, indices):
+        projection = getattr(self, branch + "_proj", None)
+        if projection is not None:
+            return projection(self.node_features(indices))
+        layers = getattr(self, branch + "_convs", None)
+        if layers is None:
+            return super().encode_gkn(data) if branch == "gkn" else super().encode_scholar_nodes(data)
+        x, edge = self.node_features(indices), data.edge_index
+        if self.variant == "sage":
+            edge = add_remaining_self_loops(edge, num_nodes=x.size(0))[0]
+        return layers[1](F.elu(layers[0](x, edge)), edge)
+
+    def encode_gkn(self, data):
+        return self._encode("gkn", data, data.node_indices)
+
+    def encode_scholar_nodes(self, data):
+        return self._encode("lkn", data, data.global_indices)
+
+    def encode_pairs(self, batch, positions, indices, all_topics):
+        if self.variant == "candidate":
+            return None, all_topics[indices]
+        return super().encode_pairs(batch, positions, indices, all_topics)
+
+    def forward(self, scholar, topic):
+        if self.variant == "candidate":
+            return self.predictor(topic).view(-1)
+        if self.variant == "concat":
+            return self.predictor(torch.cat((scholar, topic), dim=-1)).view(-1)
+        return super().forward(scholar, topic)
+
+
+def predictor_from_config(num_topics, node_degrees, config):
+    variant = config.get("variant", "full")
+    if variant not in VARIANTS:
+        raise ValueError(f"Unknown predictor variant: {variant}")
+    kwargs = {k: config[k] for k in ("embedding_dim", "hidden_dim", "out_dim", "heads", "dropout")}
+    kwargs.update(num_topics=num_topics, node_degrees=node_degrees,
+                  pooling=config.get("pooling", "mean"), fusion=config.get("fusion", "product"))
+    if variant == "full":
+        return NTSPredictor(**kwargs)
+    return AblationPredictor(variant=variant, **kwargs)
+
+
 def binary_metrics(
     labels: np.ndarray, probabilities: np.ndarray, threshold: float
 ) -> dict[str, float]:
@@ -1024,17 +1109,7 @@ def train_gnn(
     model_seed = args.model_seed if args.model_seed is not None else args.seed
     seed_everything(model_seed)
     gkn_data = dataset["gkn_data"].to(device)
-    model = NTSPredictor(
-        num_topics=len(dataset["topic_to_idx"]),
-        embedding_dim=config["embedding_dim"],
-        hidden_dim=config["hidden_dim"],
-        out_dim=config["out_dim"],
-        node_degrees=dataset["norm_degree"],
-        heads=config["heads"],
-        dropout=config["dropout"],
-        pooling=config["pooling"],
-        fusion=config["fusion"],
-    ).to(device)
+    model = predictor_from_config(len(dataset["topic_to_idx"]), dataset["norm_degree"], config).to(device)
     optimizer = torch.optim.Adam(
         model.parameters(),
         lr=config["learning_rate"],
